@@ -1569,6 +1569,14 @@ DEBUG_EAGER_SOURCE_READ = True
 # and the JSON grows by 2 hex chars per byte per hit.
 DEBUG_DUMP_MAX_BYTES = 128
 
+# Debug: log every kdo_store_callback() call to kllvm_output1.  One line per
+# attacker-controlled store the reproducer makes, which on a repro that loops is
+# tens of millions of lines (37M for a ~3h bch2 run) and tells you nothing the
+# per-outcome tally below does not.  Turn it on to debug a specific store that
+# should have been tainted and was not, e.g. a ptr landing outside every known
+# mapping; leave it off otherwise.  The tally is always printed either way.
+DEBUG_LOG_EVERY_KDO_STORE = False
+
 # Kernel text on x86_64 with nokaslr.  Used to disambiguate symbols that exist
 # in both vmlinux and the statically-linked reproducer ('memcpy' is the one that
 # bites: rrr's symbol_map is last-writer-wins, so the userspace entry clobbers
@@ -2061,7 +2069,15 @@ def __replay(rootfs, kernel, record, _ignored_addresses, func_map, symbol_map,
 	# gymnastics.  Hook counters count ALL calls in ALL tasks — they exist to say
 	# how much noise the pedigree filter is removing, so they must not be gated.
 	ctr = {'hook_calls': {}, 'target_hits': {}, 'kasan_report': 0,
-		   'print_report': 0, 'labels': 1, 'store_id_calls': {}}
+		   'print_report': 0, 'labels': 1, 'store_id_calls': {},
+		   # kdo_store_callback outcomes, replacing the per-call log line that
+		   # DEBUG_LOG_EVERY_KDO_STORE now gates.  'not_heap' and 'unmapped' are
+		   # kept apart because they mean different things: the first is a store
+		   # the reproducer made somewhere we deliberately do not taint (stack,
+		   # for instance), the second is a ptr we failed to attribute to any
+		   # mapping at all, which is a reason to suspect pm.refresh().
+		   'kdo_store_tainted': 0, 'kdo_store_not_heap': 0,
+		   'kdo_store_unmapped': 0, 'kdo_store_badlen': 0}
 	# Set once the answer is in and panda.end_analysis() has been queued.  The
 	# stop is asynchronous (queue_async(stop_run)) so hooks keep firing for a
 	# while; and panda.ending makes pandare's enable_callback() a silent no-op
@@ -2104,6 +2120,12 @@ def __replay(rootfs, kernel, record, _ignored_addresses, func_map, symbol_map,
 			# 0 while the second is not, which is the signature of "the hook
 			# never produced an on_call(kasan_report)".
 			'print_report': ctr['print_report'],
+			'kdo_store': {
+				'tainted':  ctr['kdo_store_tainted'],
+				'not_heap': ctr['kdo_store_not_heap'],
+				'unmapped': ctr['kdo_store_unmapped'],
+				'bad_len':  ctr['kdo_store_badlen'],
+			},
 		}
 		analysis['total_taint_labels'] = ctr['labels'] - 1
 		analysis['process_mappings'] = len(pm.mappings)
@@ -3469,8 +3491,10 @@ def __replay(rootfs, kernel, record, _ignored_addresses, func_map, symbol_map,
 		length   = length if length < (1 << 31) else length - (1 << 32)
 
 		if length <= 0:
-			log(f'kdo_store_cb id={store_id} ptr=0x{ptr:x} len={length} '
-				f'SKIP:non-positive-len')
+			ctr['kdo_store_badlen'] += 1
+			if DEBUG_LOG_EVERY_KDO_STORE:
+				log(f'kdo_store_cb id={store_id} ptr=0x{ptr:x} len={length} '
+					f'SKIP:non-positive-len')
 			return
 
 		store_end = ptr + length
@@ -3489,16 +3513,24 @@ def __replay(rootfs, kernel, record, _ignored_addresses, func_map, symbol_map,
 				heap_mapping = mapping
 				break
 
-		log(
-			f'kdo_store_cb id={store_id} ptr=0x{ptr:x} len={length}'
-			f' taint_enabled={panda.taint_enabled()}'
-			+ (
-				f' mapping={containing["name"]!r} 0x{containing["base"]:x}'
-				f'+0x{containing["size"]:x}'
-				if containing else f' mapping=NONE (total={len(pm.mappings)})'
+		if heap_mapping:
+			ctr['kdo_store_tainted'] += 1
+		elif containing:
+			ctr['kdo_store_not_heap'] += 1
+		else:
+			ctr['kdo_store_unmapped'] += 1
+
+		if DEBUG_LOG_EVERY_KDO_STORE:
+			log(
+				f'kdo_store_cb id={store_id} ptr=0x{ptr:x} len={length}'
+				f' taint_enabled={panda.taint_enabled()}'
+				+ (
+					f' mapping={containing["name"]!r} 0x{containing["base"]:x}'
+					f'+0x{containing["size"]:x}'
+					if containing else f' mapping=NONE (total={len(pm.mappings)})'
+				)
+				+ (' -> WILL_TAINT' if heap_mapping else ' -> SKIP')
 			)
-			+ (' -> WILL_TAINT' if heap_mapping else ' -> SKIP')
-		)
 
 		if heap_mapping is None:
 			if containing is None:
@@ -3780,6 +3812,12 @@ def __replay(rootfs, kernel, record, _ignored_addresses, func_map, symbol_map,
 					if o['target'] == tid]
 			print(f'[analysis1] {tid}: {hits} pedigree-matching hit(s), '
 				  f'outcomes={[o["outcome"] for o in obs]}')
+		print(f'[analysis1] kdo_store_callback: {ctr["kdo_store_tainted"]} tainted, '
+			  f'{ctr["kdo_store_not_heap"]} not-heap, '
+			  f'{ctr["kdo_store_unmapped"]} unmapped, '
+			  f'{ctr["kdo_store_badlen"]} bad-len'
+			  + ('' if DEBUG_LOG_EVERY_KDO_STORE else
+				 ' (per-call logging off: DEBUG_LOG_EVERY_KDO_STORE)'))
 		print(f'[analysis1] kasan_report calls: {ctr["kasan_report"]}')
 		if want_print_report:
 			# Only meaningful when a target asked for it, and then it is the first

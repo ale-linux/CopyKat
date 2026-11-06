@@ -134,7 +134,8 @@ def main() -> None:
         help='Record only this single repro ID instead of all')
     opts.add_argument('--earlystop', action='store_true', default=False,
         help='Stop the recording 60 seconds after the sentinel is hit instead of waiting for serial silence')
-    opts.add_argument('--kasan-multi-shot', metavar='PATTERN', dest='kasan_multi_shot', default=None,
+    kasan_group = opts.add_mutually_exclusive_group()
+    kasan_group.add_argument('--kasan-multi-shot', metavar='PATTERN', dest='kasan_multi_shot', default=None,
         help='Boot the VM with kasan_multi_shot in the kernel cmdline AND wait for PATTERN '
              'on the serial output before stopping the recording. PATTERN is matched as a '
              'literal string (not a regex), so characters like +, /, and . are safe to use '
@@ -144,9 +145,17 @@ def main() -> None:
              'clean exits are still detected. NOTE: kasan_multi_shot is added to the kernel '
              'cmdline only when the VM snapshot is (re)created — delete the existing '
              'rootfs.qcow2 to force a fresh boot with the new parameter.')
+    kasan_group.add_argument('--kasan-multi-shot-any', action='store_true', default=False,
+        help='Like --kasan-multi-shot but open-ended: boot the VM with kasan_multi_shot in the '
+             'kernel cmdline without naming a target pattern, so recording stops on the first '
+             'of the usual hardcoded sentinels and then drains serial until it has been quiet '
+             'for 30 seconds. Use this to capture every report a repro produces in one '
+             'recording instead of picking one up front. Same snapshot caveat as '
+             '--kasan-multi-shot: delete rootfs.qcow2 to force a fresh boot.')
     args = opts.parse_args()
 
-    kdo.update_config(share_path=str(args.share_path), kasan_multi_shot=bool(args.kasan_multi_shot))
+    kdo.update_config(share_path=str(args.share_path),
+                      kasan_multi_shot=bool(args.kasan_multi_shot or args.kasan_multi_shot_any))
 
     # Establish and verify the working root.  Everything that follows relies on
     # this as the stable base directory.
