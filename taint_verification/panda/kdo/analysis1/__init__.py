@@ -861,6 +861,271 @@ BUG_CATALOGUE = (
 		'confirm':  'kasan_report',
 	},
 	{
+		# The FIFTH source-read memcpy entry, and the first one anywhere in this
+		# catalogue whose access happens in HARD IRQ CONTEXT.  The report:
+		#
+		#     BUG: KASAN: slab-out-of-bounds in __bpf_get_stackid+0x549/0x9a0
+		#     Write of size 32 at addr ffff888026ab2528 by task repro/3603
+		#     kasan_report+0xbb/0x190
+		#     kasan_check_range+0x14c/0x1a0
+		#     memcpy+0x39/0x60
+		#     __bpf_get_stackid+0x549/0x9a0
+		#     bpf_get_stackid_pe+0x20b/0x350
+		#     bpf_prog_ee169d054574282b+0x24/0x39
+		#     bpf_overflow_handler+0x296/0x6b0
+		#     __perf_event_overflow+0x3ea/0x760
+		#     perf_swevent_hrtimer+0x3e4/0x460
+		#     __hrtimer_run_queues+0x1d0/0xb50
+		#     hrtimer_interrupt+0x31c/0x790
+		#     __sysvec_apic_timer_interrupt+0x187/0x550
+		#     asm_sysvec_apic_timer_interrupt+0x16/0x20
+		#
+		# The faulting frame is a `call memcpy`, so memcpy is the hook and rdi/rsi/rdx
+		# hold (dest, src, len) — the same shape as the four memcpy entries above.
+		# The disassembly (gdb prints its <sym+N> labels in DECIMAL; the offsets below
+		# are the hex ones the report uses):
+		#
+		#   __bpf_get_stackid+0x537: lea    0x10(%rbp),%rdi   ; dest
+		#   __bpf_get_stackid+0x53b: mov    0x18(%rsp),%rsi   ; src, off the stack
+		#   __bpf_get_stackid+0x540: lea    0xc(%rbp),%r14
+		#   __bpf_get_stackid+0x544: call   memcpy
+		#   __bpf_get_stackid+0x549: call   __sanitizer_cov_trace_pc  <- +0x549
+		#
+		# 0x544 + 5 (call rel32) = 0x549, so the offset the report prints is the RETURN
+		# ADDRESS of the `call memcpy` — what callstack_instr gives as callers[0] at
+		# memcpy entry, hence ('frame', 0, ..., 0x549).  That the return address itself
+		# holds another `call` (to the KCOV trace hook) changes nothing: the pedigree
+		# compares the address, and nothing in the source path decodes the instruction
+		# living there.  It does mean on_call fires again immediately afterwards for
+		# __sanitizer_cov_trace_pc, which is not a catalogue hook and is dropped by the
+		# hook_targets dict lookup at the top of on_call.
+		#
+		# THIS ENTRY'S REPORT CAME WITH memcpy's FULL DISASSEMBLY, which turns two
+		# things the earlier memcpy entries inferred from report text into observed
+		# facts.  Recorded here because it is the first direct confirmation:
+		#
+		#   memcpy+0x1b: call kasan_check_range   ; src,  %edx = 0 (read)
+		#   memcpy+0x20: test %al,%al
+		#   memcpy+0x22: je   memcpy+0x50
+		#   memcpy+0x34: call kasan_check_range   ; dest, $0x1,%edx (write)
+		#   memcpy+0x39: test %al,%al             <- the +0x39 the report prints
+		#   memcpy+0x3b: je   memcpy+0x50
+		#   memcpy+0x4b: jmp  __memcpy            ; the copy
+		#   memcpy+0x50: xor  %eax,%eax; ret      ; returns NULL, no copy
+		#
+		# First: memcpy+0x39 is the return address of the SECOND kasan_check_range, the
+		# DESTINATION check.  The first (src, %edx zeroed) passed, and reaching the
+		# second proves it, so the confirming report is about dest — which is what
+		# report_matches' range test needs, and it would reject a src-range report in
+		# any case.  Second: both `je`s land on +0x50, which zeroes eax and returns
+		# without ever reaching the `jmp __memcpy` at +0x4b.  That is the mem*() veto
+		# of "GETTING THE STORE TO EXECUTE" in the actual instructions, and it is why
+		# this entry is source-only: the occurrence whose report is PRINTED never
+		# copies, so there is no store for a destination probe to watch.
+		#
+		# Reading src is not a workaround for that but the same answer — the copy is
+		# verbatim, so taint2 propagates labels byte-for-byte and src[0..32) carries
+		# exactly the labels post-store dest[0..32) would.
+		#
+		# confirm='kasan_report' fires here, confirmed by the same frame that the other
+		# memcpy entries rely on: kasan_check_range+0x14c IS a frame in the report,
+		# which it can only be if kasan_report was reached by a real CALL rather than
+		# the tail jump of "THE FOURTH SHAPE" — kasan_check_range returns
+		# `!kasan_report(...)` and the negation forces a non-sibling call.
+		#
+		# HARD IRQ CONTEXT is what is genuinely new, and it needs no new machinery,
+		# but the reasons are worth writing down because none of them is obvious.
+		# asm_sysvec_apic_timer_interrupt at the base of the stack means a timer
+		# interrupt fired, ran a perf overflow handler, and that handler called a BPF
+		# program which reached this memcpy.  So, unlike every other entry:
+		#
+		#   * THE PEDIGREE STILL MATCHES.  An interrupt entry is not a `call`, so
+		#     callstack_instr pushes no frame for it (it only pushes when a block ENDS
+		#     IN A CALL) and asm_sysvec_apic_timer_interrupt never appears in callers().
+		#     That costs nothing here: the pedigree is anchored at frame 0 on
+		#     __bpf_get_stackid+0x549, which is an ordinary `call memcpy` well above the
+		#     interrupt boundary, and every frame between it and the IRQ entry is a real
+		#     call.  A pedigree anchored on the IRQ entry itself could not work.
+		#   * THE SHADOW STACK IS SHARED WITH THE INTERRUPTED TASK.  analysis1 loads
+		#     callstack_instr with no arguments, so stack identity is the STACK_ASID
+		#     default: get_stackid() returns (panda_current_asid(cpu), 0, 0).  An
+		#     interrupt does not change cr3, so the IRQ frames are pushed onto the same
+		#     shadow stack as the task they interrupted, directly above it.  That is
+		#     exactly what makes frame 0 come out right.  Note rrr's own TRACE path
+		#     loads the plugin with stack_type=threaded, which would segregate by
+		#     (pid, tid, in_kernel) instead; this analysis does not use that path.
+		#   * ctx='repro' IS STILL CORRECT, for a reason that is luck rather than
+		#     design.  _in_repro() asks OSI for `current`, and an interrupt borrows the
+		#     interrupted task's task_struct without switching it, so `current` during
+		#     the IRQ is still the task that was running — the reproducer, matching the
+		#     report's "by task repro/3603".  The timer fires on whatever task happens
+		#     to be on the CPU, though, so the same bug could equally be reported
+		#     against an unrelated task; if this entry resolves but never hits, ctx is
+		#     the first thing to relax to 'any'.  Keeping 'repro' matches the report we
+		#     actually have and keeps the OSI walk pruning the hot memcpy hook.
+		#
+		# The source buffer is a perf callchain, which is where the taint question
+		# actually lives: src comes off the stack (0x18(%rsp)) and holds the IP entries
+		# perf_callchain collected, i.e. the reproducer's own return addresses from the
+		# moment the timer interrupted it.  So any labels on it arrive as repro stack /
+		# register state -> perf callchain buffer -> this memcpy, which is a shorter
+		# route than the buffer_head hops the UDF entries depend on.
+		#
+		# A SECOND BUG IN THE SAME FUNCTION.  The bpf_get_stackid entry below is
+		# anchored at __bpf_get_stackid+0x93a on __asan_report_store8_noabort, and
+		# stack_map_get_build_id_offset reaches this function at +0x8a9.  All three are
+		# different offsets describing different accesses, so none can confirm another,
+		# and they do not contend: this one is source-only, so it never touches the
+		# single watcher/probe pair the two destination entries arbitrate over.  Hence
+		# a distinct id — 'bpf_get_stackid' is taken, and the ids are the keys under
+		# which observations are reported in analysis1.json.
+		'id':       'bpf_get_stackid_memcpy',
+		'hook':     'memcpy',
+		'args':     'memcpy',
+		# Frame 0 alone, like the ext4 and UDF entries: __bpf_get_stackid+0x549 is one
+		# call site on the stackid path and is already specific, unlike p9_read_work's
+		# _copy_to_iter+0x997, which matches every pipe/socket read through that call
+		# site and needed an 'anywhere' to prune.  bpf_get_stackid_pe+0x20b and
+		# bpf_overflow_handler+0x296 are on the stack (the report prints both without a
+		# '?', so ORC resolved them from real frames) and either can be added as an
+		# 'anywhere' if this ever needs more pruning.
+		#
+		# This makes FIVE targets on the `memcpy` hook.  That widens hook_prefilter
+		# rather than breaking it: all five constrain frame 0, so the prefilter stays a
+		# depth-1 query whose test is an OR over targets.
+		'pedigree': (('frame', 0, ('__bpf_get_stackid',), 0x549),),
+		# hook == store_fn == memcpy, so the window spans exactly one call and the
+		# confirming report can only be the one that call raised — same reasoning as
+		# the other memcpy entries.  The ordering falls out too: kasan_report runs
+		# INSIDE memcpy, so the window is confirmed, the source read taken and the
+		# observation finalised before on_ret(memcpy) arrives to close it.
+		'store_fn': 'memcpy',
+		# "by task repro/3603" — see the hard-IRQ note above for why `current` is
+		# still the reproducer inside the interrupt.
+		'ctx':      'repro',
+		'source':   True,
+		'dest':     False,
+		'confirm':  'kasan_report',
+	},
+	{
+		# The SIXTH source-read memcpy entry, and the first whose source is
+		# verifier state rather than bytes the reproducer wrote straight into the
+		# kernel.  The report:
+		#
+		#     BUG: KASAN: slab-out-of-bounds in copy_array+0x96/0x100
+		#     Write of size 80 at addr ffff888011433b80 by task repro/4431
+		#     kasan_report+0xbf/0x1f0
+		#     ? copy_array+0x96/0x100
+		#     kasan_check_range+0x150/0x1a0
+		#     memcpy+0x3d/0x60
+		#     copy_array+0x96/0x100
+		#     copy_verifier_state+0xa9/0xc60
+		#     ? __kasan_krealloc+0x149/0x180
+		#     pop_stack+0x97/0x310
+		#     do_check_common+0x559c/0xc1b0
+		#     bpf_check+0x8416/0xc370
+		#
+		# gdb, in its <sym+N> decimal labels (hex in parentheses):
+		#
+		#   copy_array+0x82: call   __sanitizer_cov_trace_pc
+		#   copy_array+0x88: mov    %r12,%rdx    ; bytes = n * size
+		#   copy_array+0x8b: mov    %r13,%rsi    ; src
+		#   copy_array+0x8e: mov    %rbp,%rdi    ; dst
+		#   copy_array+0x91: call   memcpy
+		#   copy_array+0x96: call   __sanitizer_cov_trace_pc   <- report's offset
+		#
+		# so +0x96 is the RETURN ADDRESS of the `call memcpy` — exactly callers[0]
+		# at memcpy entry — and rdi/rsi/rdx are (dst, src, len) as memcpy wants
+		# them.  The instruction living at that return address is a KCOV call, not
+		# a store: nothing decodes it (the same point the bpf_get_stackid_memcpy
+		# entry makes), and on_call drops it as a non-hook.
+		#
+		# The confirming report is about the DESTINATION.  This kernel's memcpy is
+		# KASAN's outline wrapper — the same shape the udf_find_entry report came
+		# with, at this build's offsets:
+		#
+		#   memcpy+0x1f: call kasan_check_range   ; src,  %edx = 0 (read)
+		#   memcpy+0x24: test %al,%al
+		#   memcpy+0x26: je   memcpy+0x54
+		#   memcpy+0x38: call kasan_check_range   ; dest, $0x1,%edx (write)
+		#   memcpy+0x3d: test %al,%al             <- the offset the report prints
+		#   memcpy+0x3f: je   memcpy+0x54
+		#   memcpy+0x4f: jmp  __memcpy
+		#   memcpy+0x54: pop  %rbp
+		#   memcpy+0x55: xor  %eax,%eax
+		#   memcpy+0x5b: jmp  __x86_return_thunk  ; returns NULL, no copy
+		#
+		# Reaching +0x3d proves the src check passed, so the printed report is the
+		# dest one — which is what report_matches' range test needs.  And both `je`s
+		# land on the +0x54 epilogue, short of the `jmp __memcpy`, so the occurrence
+		# whose report is printed never copies: source-only is forced here, for the
+		# reason in "GETTING THE STORE TO EXECUTE", not chosen for convenience.
+		# Reading src is not a proxy for the destination reading either: the copy is
+		# verbatim, so taint2's byte-for-byte propagation makes src[0..80) carry
+		# exactly the labels dst[0..80) would have received.
+		#
+		# The function is the static helper in kernel/bpf/verifier.c
+		#     static void *copy_array(void *dst, const void *src, size_t n,
+		#                             size_t size, gfp_t flags)
+		# which reuses dst when ksize(dst) is large enough and memcpy()s n*size
+		# bytes into it.  The OOB itself is v6.1's ksize()-versus-KASAN-size bug,
+		# fixed upstream by "bpf: Always use maximal size for copy_array()": ksize()
+		# is the slab bucket size while KASAN records the size that was requested,
+		# so growing jmp_history within one bucket writes past the recorded object.
+		# That only explains the report's shape (a write of exactly the memcpy
+		# length, against a dst the verifier believes is large enough).
+		#
+		# THE PEDIGREE IS ANCHORED AT FRAME 1, NOT FRAME 0, and that is this
+		# entry's one non-obvious choice.  copy_array is NOT a unique symbol name:
+		# arch/x86/kernel/cpu/hypervisor.c also defines
+		#     static void __init copy_array(const void *src, void *target,
+		#                                   unsigned int size)
+		# and rrr's symbol_map is keyed by bare symbol name with last-writer-wins
+		# (rrr/__init__.py:952-967).  ('frame', 0, ('copy_array',), 0x96) would
+		# therefore bind to whichever of the two nm printed last; if that is the
+		# .init.text one, the target still resolves, reports itself available, and
+		# silently never matches — the failure mode the fuse_dev_do_write_report
+		# fallback note warns about.  _first_ksym() cannot break the tie: both are
+		# kernel text, so the first spelling that resolves wins.
+		#
+		# copy_verifier_state+0xa9 is unique and equally specific.  It is the
+		# return address of the `call copy_array` that reached this memcpy, and
+		# copy_array contains exactly ONE memcpy (the dump above), so naming the
+		# caller pins the same instruction the report names.  The other copy_array
+		# calls in copy_verifier_state are reached through copy_func_state, so
+		# their frame 1 is copy_func_state+..., never this offset.  Frame 0 still
+		# has to be the real call stack; _pedigree_matches only tests what it names.
+		#
+		# WHICH COPY.  copy_verifier_state calls copy_array directly for
+		# jmp_history, before anything else:
+		#     dst_state->jmp_history = copy_array(dst_state->jmp_history,
+		#             src->jmp_history, src->jmp_history_cnt,
+		#             sizeof(struct bpf_idx_pair), GFP_USER);
+		# 80 bytes = 10 struct bpf_idx_pair, i.e. ten {prev_idx, idx} pairs of BPF
+		# instruction indexes for the state being popped.  src is that popped
+		# state's kernel heap array; the pairs are indexes the verifier wrote while
+		# walking a program the reproducer loaded, so labels (if any) arrive as
+		# repro heap -> bpf(BPF_PROG_LOAD) copy_from_user of the insns -> insn_idx
+		# arithmetic on jump offsets -> jmp_history -> this memcpy.  If this entry
+		# hits but reads untainted, that chain is the first thing to check.
+		'id':       'copy_array',
+		'hook':     'memcpy',
+		'args':     'memcpy',
+		'pedigree': (('frame', 1, ('copy_verifier_state',), 0xa9),),
+		# hook == store_fn == memcpy, so the window spans exactly one call and the
+		# confirming report can only be the one that call raised — same reasoning as
+		# the other memcpy entries.  kasan_report runs INSIDE memcpy, which is
+		# inside copy_array, so the window is confirmed, the source read taken and
+		# the observation finalised before on_ret(memcpy) arrives to close it.
+		'store_fn': 'memcpy',
+		# "by task repro/4431" — the reproducer's own BPF_PROG_LOAD path
+		# (__sys_bpf -> bpf_prog_load -> bpf_check), not a kworker.
+		'ctx':      'repro',
+		'source':   True,
+		'dest':     False,
+		'confirm':  'kasan_report',
+	},
+	{
 		# CONFIG_KASAN_INLINE: the shadow check is open-coded into
 		# fuse_dev_do_write and the only call left on the failure path is the
 		# report thunk, so the report has no KASAN-helper frame to hook —
@@ -1217,7 +1482,7 @@ BUG_CATALOGUE = (
 		# wrong one.  A missing symbol instead fails loudly ('pedigree symbol
 		# ntfs_set_ea not found', target disabled with a reason in analysis1.json),
 		# which is the better failure for an offset that is only valid for one build.
-		'pedigree':    (('frame', 0, ('ntfs_set_ea',), 0x1271),),
+		'pedigree':    (('frame', 0, ('ntfs_set_ea',), 0x1271),), # must stay like this
 		# The store lands back on the hot path inside ntfs_set_ea itself (the cold
 		# block jumps to +0x79c), well before it returns to ntfs_setxattr.
 		'store_fn':    'ntfs_set_ea',
